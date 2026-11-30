@@ -8,11 +8,13 @@ function fixture() {
   class Clock extends Date { static now() { return Date.parse('2026-10-31T15:30:00Z'); } }
   const rows = [], learned = [];
   const ctx = vm.createContext({ Date: Clock, SHEET: { STOCK: 'Stock', FOLLOWERS: 'Followers' },
-    STATUS: { POSTED: 'posted' }, OUTCOME_SCORE_VERSION: 'outcome-v1',
+    STATUS: { POSTED: 'posted' }, OUTCOME_SCORE_VERSION: 'outcome-v1', ss: () => ({ getSheetByName: () => null }),
     readTable: sheet => sheet === 'Stock' ? rows : [{ date: '2026-11-01', followers: 300, delta: '' }],
     pearson: () => null, analyzeAxes: mode => { learned.push(mode); return { outcomeName: 'reach', ranked: [] }; },
   });
-  vm.runInContext(fs.readFileSync(new URL('../gas/src/WebApp.js', import.meta.url), 'utf8'), ctx);
+  for (const file of ['ReachRankings', 'WeeklyReachRanks', 'WebApp']) {
+    vm.runInContext(fs.readFileSync(new URL('../gas/src/' + file + '.js', import.meta.url), 'utf8'), ctx);
+  }
   ctx.assertAccess = token => { if (token !== 'valid') throw new Error('Unauthorized'); };
   function add(text, posted_at, impressions, extra = {}) {
     rows.push({ text, posted_at, impressions, status: 'posted', metrics_at: '2026-11-01 00:30',

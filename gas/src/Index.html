@@ -42,6 +42,8 @@
   .bar-fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 4px; opacity: .75; }
   .bar-val { color: var(--sub); white-space: nowrap; }
   .top-row { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  .top-row a { color: inherit; text-decoration-color: var(--accent); text-underline-offset: .18em; overflow-wrap: anywhere; }
+  .top-row a:focus-visible { outline: 2px solid var(--accent); }
   .top-row:first-of-type { border-top: none; margin-top: 0; padding-top: 0; }
   .atiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
   .atile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
@@ -202,8 +204,9 @@
       return;
     }
     var periodNote = '<div class="list-count">' + esc(d.period.label) + ' · ' +
-      (d.period.from ? esc(d.period.from) + '〜' : '') + esc(d.period.through) + '時点 · 計測済み ' + d.total.n + '件</div>';
-    if (!d.total.n) {
+      (d.period.from ? esc(d.period.from) + '〜' : '') + esc(d.period.through) + 'までの投稿 · 計測済み ' + d.total.n + '件' +
+      (d.lastMeasuredAt ? ' · 最終計測 ' + esc(d.lastMeasuredAt) + ' JST' : '') + '</div>';
+    if (!d.total.n && !(d.growth && d.growth.measured)) {
       el.innerHTML = controls + periodNote + '<div class="empty">この期間に計測済みの投稿はありません。別の期間を選んでください。</div>';
       return;
     }
@@ -313,21 +316,58 @@
         '</div></div>';
     }).join('');
 
+    function postTitle(p) {
+      var label = esc(p.text);
+      return /^https:\/\/x\.com\/i\/web\/status\/\d+$/.test(p.url || '')
+        ? '<a href="' + esc(p.url) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>' : label;
+    }
+    function count(n) { return Number(n).toLocaleString('ja-JP'); }
+    function change(n) { return n > 0 ? '+' + count(n) : count(n); }
+    var g = d.growth;
+    var growthHtml = '';
+    if (g) {
+      var dates = g.previousDay ? g.previousDay + ' → ' + g.asOf : g.asOf;
+      growthHtml = '<div class="card"><h3 class="sec">オーガニック表示の増加順</h3>' +
+        (dates ? '<div class="reason">' + esc(dates) + ' 計測（日本時間）' + (g.stale ? ' · 最新の計測から8日超' : '') + '</div>' : '') +
+        (g.compared ? '<div class="meta">同じ2日で比較できる投稿 ' + g.compared + '件</div>' : '') +
+        g.top.map(function (p, i) {
+          return '<div class="top-row"><div class="meta"><b>' + (i + 1) + '位　' + change(p.delta) + '表示</b><span>累計 ' + count(p.imp) +
+            '</span><span>比較対象内の累計順位 ' + p.previousRank + '位 → ' + p.rank + '位</span></div>' + postTitle(p) + '</div>';
+        }).join('') +
+        (!g.top.length ? '<p>' + (g.compared ? '比較した投稿に増加はありませんでした。' :
+          '比較できる2回分のオーガニック計測がまだありません。') + '</p>' : '') +
+        (g.first || g.other ? '<div class="reason">初回計測 ' + g.first + '件 · 比較日が異なる投稿 ' + g.other + '件</div>' : '') + '</div>';
+    }
+    var recent = d.recentLeaders || [];
+    var recentHtml = '<div class="card"><h3 class="sec">直近7日に投稿した上位3件</h3>' +
+      '<div class="reason">投稿日で絞った最新の累計表示数。公開値・取得元不明の旧データを含みます。</div>' +
+      (recent.length ? recent.map(function (p, i) {
+        return '<div class="top-row"><div class="meta"><b>' + (i + 1) + '位　' + count(p.imp) + '表示</b><span>' +
+          esc(p.posted_at) + ' 投稿</span></div>' + postTitle(p) + '</div>';
+      }).join('') : '<p>この7日間の投稿で計測済みのものはありません。</p>') + '</div>';
+    var allUnchanged = d.previousReportAt && d.top10.length === 10 && d.top10.every(function (p, i) {
+      return p.previous && p.previous.rank === i + 1 && p.previous.imp === p.imp;
+    });
     var rankingHtml =
-      '<div class="card"><h3 class="sec">' + esc(d.period.label) + ' · ' + 'オーガニックインプレッション Top10' + '</h3>' +
+      '<div class="card"><h3 class="sec">' + esc(d.period.label) + ' · 累計表示数 Top10</h3>' +
+      '<div class="reason">公開値・取得元不明の旧データを含む参考値。' +
+      (d.previousReportAt ? esc(d.previousReportAt) + ' の週報と比較。' : '') + '</div>' +
+      (allUnchanged ? '<p>前回週報から上位10件の順位・表示数に変化はありません。</p>' : '') +
       d.top10.map(function (p, i) {
         return '<div class="top-row"><div class="meta">' +
           '<span class="badge b-posted">' + (i + 1) + '位</span>' +
+          '<b>' + count(p.imp) + '表示</b>' +
+          (d.previousReportAt ? '<span>' + (p.previous ? '前回 ' + p.previous.rank + '位 / ' + change(p.imp - p.previous.imp) + '表示' : '前回はTop10圏外') + '</span>' : '') +
           (p.clicks !== null ? '<span>👤' + p.clicks + (p.clickRate !== null ? '(' + p.clickRate + '%)' : '') + '</span>' : '') +
-          '<span>👁' + p.imp + '</span><span>❤️' + p.likes + '</span><span>🔁' + p.rt + '</span>' +
+          '<span>❤️' + p.likes + '</span><span>🔁' + p.rt + '</span>' +
           '<span>' + esc(catLabel(p.category)) + (p.score !== null ? ' / ' + p.score + '点' : '') + '</span>' +
-          (p.promoted ? '<span>💰広告分除外済</span>' : '') +
+          (p.promoted ? '<span>' + (p.verifiedOrganic ? '広告分を除外' : '広告あり・旧計測値') + '</span>' : '') +
           '<span>' + esc(p.posted_at) + '</span></div>' +
-          '<div class="body-text" style="font-size:13.5px">' + esc(p.text) + '</div></div>';
+          '<div class="body-text" style="font-size:13.5px">' + postTitle(p) + '</div></div>';
       }).join('') + '</div>';
 
     el.innerHTML =
-      controls + periodNote + tiles + rankingHtml + followChart + axesHtml +
+      controls + periodNote + (g && g.compared ? growthHtml + recentHtml : recentHtml + growthHtml) + rankingHtml + tiles + followChart + axesHtml +
       '<div class="card"><h3 class="sec">時間帯別 平均インプ（バー=平均 / 点=個々の投稿 / 👤=プロフクリック率）</h3>' + bars(d.bySlot, true) + '</div>' +
       '<div class="card"><h3 class="sec">曜日別 平均インプ</h3>' + bars(d.byDay, false) + '</div>' +
       '<div class="card"><h3 class="sec">カテゴリ別 平均インプ</h3>' + bars(d.byCat.map(function (x) { return { key: catLabel(x.key), n: x.n, impAvg: x.impAvg, likesAvg: x.likesAvg, engRate: x.engRate, clickRate: x.clickRate, points: x.points }; }), false) + '</div>' +
@@ -336,7 +376,7 @@
       '<div class="card"><h3 class="sec">読むときの注意</h3><div class="reason">' +
       '期間は投稿日を基準にしています。数値は保存済みの最新計測値で、指定期間中だけに得たインプレッション数ではありません。フォロワー推移は期間指定にかかわらず直近30件、軸別の学習結果は全期間を選んだ場合だけ表示します。<br>' +
       '最終目的はフォロワー増ですが、<b>Xは「どのポストで何人増えたか」を返しません</b>。そのため ①フォロワー数は日次スナップショットの差分、②ポスト単位は 👤プロフィールクリック（フォローの直前行動）で代替評価しています。<br>' +
-      'インプはオーガニック基準（広告分は分離済み。分離できないプロモ投稿は除外）。計測時点からの経過時間で有利不利が出るため、直近の投稿は値が育ちきっていません。プロフィールクリックはAPIの制約で直近30日程度の投稿のみ取得できます。' +
+      'オーガニック増加は、Xからオーガニックとして取得した同じ投稿の2回の実測を比較します。累計表示数には公開値・取得元不明の旧データを含みます。広告を分離できないと判明した投稿は累計から除外しています。' +
       '</div></div>';
   }
 
