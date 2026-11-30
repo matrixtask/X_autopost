@@ -423,16 +423,16 @@ function api_scheduleNow(token) {
 function api_analytics(token, period) {
   assertAccess(token);
   var window = analyticsWindow_(period);
-  var rows = readTable(SHEET.STOCK).filter(function (r) {
-    if (String(r.status) !== STATUS.POSTED || !r.metrics_at) return false;
-    if (r.impressions === '' || r.impressions == null || !isFinite(Number(r.impressions)) || Number(r.impressions) < 0) return false;
-    if (String(r.promoted) === 'yes' && r.paid_impressions === '') return false;
+  var stock = readTable(SHEET.STOCK);
+  var selected = stock.filter(function (r) {
+    if (String(r.status) !== STATUS.POSTED) return false;
     if (window.days) {
       var posted = analyticsPostedAt_(r.posted_at);
       if (posted === null || posted < window.start || posted > window.end) return false;
     }
     return true;
   });
+  var rows = selected.filter(reachReportedTotalEligible_);
 
   var DAYS = ['日', '月', '火', '水', '木', '金', '土'];
   function agg(map, key, r) {
@@ -464,6 +464,8 @@ function api_analytics(token, period) {
   function rowView(r) {
     var postedAt = String(r.posted_at || '');
     return {
+      id: String(r.id || ''),
+      url: storedTweetUrl_(r),
       text: String(r.text).slice(0, 90),
       imp: Number(r.impressions || 0),
       likes: Number(r.likes || 0),
@@ -474,6 +476,7 @@ function api_analytics(token, period) {
       posted_at: postedAt,
       slot: postedAt.length >= 16 ? postedAt.slice(11, 13) + '時台' : '',
       promoted: String(r.promoted) === 'yes',
+      verifiedOrganic: r.metrics_source === 'organic',
       clicks: r.profile_clicks === '' ? null : Number(r.profile_clicks),
       clickRate: r.profile_clicks !== '' && Number(r.impressions) > 0
         ? Math.round(1000 * Number(r.profile_clicks) / Number(r.impressions)) / 10 : null,
@@ -481,7 +484,13 @@ function api_analytics(token, period) {
   }
   // 表示順は常にオーガニックインプレッション。クリックは補助表示。
   var hasClicks = rows.some(function (r) { return r.profile_clicks !== ''; });
-  var top10 = sorted.slice(0, 10).map(rowView);
+  var baseline = window.days ? null : weeklyReachBaseline_(new Date(window.end));
+  var top10 = sorted.slice(0, 10).map(function (r) {
+    var view = rowView(r);
+    view.previous = baseline && baseline.byId[view.id] || null;
+    return view;
+  });
+  var growth = organicGrowthRanking_(selected, window.end);
   var table = sorted.map(rowView);
 
   // フォロワー推移（直近30日）
@@ -533,11 +542,20 @@ function api_analytics(token, period) {
 
   return JSON.stringify({
     period: { key: window.key, label: window.label, from: window.from, through: window.through },
+    lastMeasuredAt: rows.reduce(function (last, r) {
+      return String(r.metrics_at) > last ? String(r.metrics_at) : last;
+    }, ''),
     total: { n: rows.length, imp: totalImp, likes: totalLikes },
     bySlot: toList(bySlot),
     byDay: toList(byDay),
     byCat: toList(byCat),
     top10: top10,
+    previousReportAt: baseline ? baseline.previousAt : '',
+    growth: { asOf: growth.asOf, previousDay: growth.previousDay, measured: growth.measured,
+      compared: growth.compared, first: growth.first, other: growth.other, stale: growth.stale,
+      top: growth.top.map(function (r) { return { text: String(r.text).slice(0, 90), url: storedTweetUrl_(r),
+        imp: r.imp, delta: r.delta, rank: r.rank, previousRank: r.previousRank }; }) },
+    recentLeaders: recentPostLeaders_(selected, window.end).map(rowView),
     table: table,
     scatter: scatter,
     corr: corr === null ? null : Math.round(corr * 100) / 100,
@@ -587,12 +605,7 @@ function analyticsWindow_(period) {
 
 /** Stockの日本時間を厳密に読む。不正日付・欠損を最近の投稿に含めない。 */
 function analyticsPostedAt_(value) {
-  var text = String(value || '');
-  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(text)) return null;
-  var ms = Date.parse(text.replace(' ', 'T') + '+09:00');
-  if (!isFinite(ms)) return null;
-  var roundtrip = new Date(ms + 9 * 3600000).toISOString().replace('T', ' ').slice(0, text.length);
-  return roundtrip === text ? ms : null;
+  return reachRankTime_(value);
 }
 
 /**

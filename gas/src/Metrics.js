@@ -40,11 +40,57 @@ function metricsTargets(rows) {
     // 判定すると、それを「固定済み」と誤認して未熟な数字が残り続ける。
     // 計測時点の経過時間で見れば、枠が戻ったときに自動で取り直される。
     var age = metricsAgeHours(r);
+    // organic表示値を保存したままpublicだけを再取得した場合も、取得済みの成熟度を使う。
+    // 表示・根拠用metrics_atは進めず、読み取り対象の管理時刻を分離する。
+    var checked = organicMetricObservation_(String(r.metrics_checked_at || ''), 0);
+    var posted = postedAtMs(r);
+    if (checked && posted !== null) {
+      var checkedMs = Date.parse(checked.at.replace(' ', 'T') + ':00+09:00');
+      if (checkedMs >= posted && checkedMs <= nowJst().getTime()) {
+        var checkedAge = (checkedMs - posted) / 3600000;
+        age = age === null ? checkedAge : Math.max(age, checkedAge);
+      }
+    }
     if (age === null || age < settleH) fresh.push(r); else frozen++;
   });
   // 未計測を先に。次に新しい投稿（＝プロフィールクリックが消える前に取るべきもの）
   fresh.sort(function (a, b) { return (postedAtMs(b) || 0) - (postedAtMs(a) || 0); });
   return { targets: never.concat(fresh), frozen: frozen, settleDays: settleDays };
+}
+
+/** 厳密なorganic実測だけを、異なる日本時間の日付で直近2回保持する。 */
+function organicMetricObservation_(at, imp) {
+  if (typeof at !== 'string' || !/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(at) ||
+      typeof imp !== 'number' || !Number.isSafeInteger(imp) || imp < 0) return null;
+  var ms = Date.parse(at.replace(' ', 'T') + ':00+09:00');
+  if (!isFinite(ms) || new Date(ms + 9 * 3600000).toISOString().slice(0, 16).replace('T', ' ') !== at) return null;
+  return { at: at, imp: imp };
+}
+
+/** Sheetsの既存セルはplain textの数字でもよい。JSON/API値の検証とは分ける。 */
+function organicStockCount_(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function organicMetricHistory_(row, observation) {
+  var history = [];
+  try { history = JSON.parse(row.organic_history || '[]'); } catch (e) { history = []; }
+  if (!Array.isArray(history)) history = [];
+  // 旧impressions/outcome_metricsはpublic混入の可能性があり、出所不明の値を種にしない。
+  if (row.metrics_source === 'organic') {
+    var previous = organicMetricObservation_(String(row.metrics_at || ''), organicStockCount_(row.impressions));
+    if (previous) history.push(previous);
+  }
+  if (observation) history.push(observation);
+  var days = {};
+  history.forEach(function (item) {
+    var valid = item && organicMetricObservation_(item.at, item.imp);
+    if (!valid) return;
+    var day = valid.at.slice(0, 10);
+    if (!days[day] || days[day].at <= valid.at) days[day] = valid;
+  });
+  return Object.keys(days).sort().slice(-2).map(function (day) { return days[day]; });
 }
 
 function fetchTweetMetrics() {
@@ -125,21 +171,33 @@ function fetchTweetMetrics() {
       if (!row) return;
       var pub = t.public_metrics || {};
       var org = t.organic_metrics;
-      var hasOrganic = org && typeof org.impression_count === 'number';
+      var observation = org && organicMetricObservation_(nowStr, org.impression_count);
+      var hasOrganic = !!observation;
+      var history = organicMetricHistory_(row, observation);
+      var preserved = !hasOrganic && history.length ? history[history.length - 1] : null;
+      // 旧版の広告分離済み列も破壊しない。ただし旧版ではpublic上書きがあり得るため
+      // organicと認定せず、厳密な履歴・増加ランキングには採用しない。
+      var legacyPreserved = !hasOrganic && !preserved && row.metrics_source !== 'public' &&
+        (String(row.promoted) === 'yes' || organicStockCount_(row.paid_impressions) > 0)
+        ? organicMetricObservation_(String(row.metrics_at || ''), organicStockCount_(row.impressions)) : null;
+      var displayObservation = preserved || legacyPreserved;
       // 分析に使うimpressions/likesはオーガニック値。広告分はpaid_impressionsに分離
       var imp = hasOrganic ? org.impression_count : (typeof pub.impression_count === 'number' ? pub.impression_count : '');
       var paid = hasOrganic ? Math.max(0, (pub.impression_count || 0) - org.impression_count) : '';
       var postedMs = postedAtMs(row);
       var updates = {
-        impressions: imp,
-        likes: hasOrganic && typeof org.like_count === 'number' ? org.like_count : (pub.like_count || 0),
+        impressions: displayObservation ? displayObservation.imp : imp,
+        metrics_source: hasOrganic || preserved ? 'organic' : (legacyPreserved ? 'unknown' : 'public'),
+        likes: displayObservation ? row.likes : (hasOrganic && typeof org.like_count === 'number' ? org.like_count : (pub.like_count || 0)),
         retweets: pub.retweet_count || 0,
         replies: pub.reply_count || 0,
-        metrics_at: nowStr,
+        metrics_at: displayObservation ? displayObservation.at : nowStr,
+        metrics_checked_at: nowStr,
         // 「投稿から何時間後の数字か」。計測が不定期になると、若い投稿ほど
         // 数字が小さく出て、内容の差と区別がつかなくなる。分析側で揃えるために残す
-        metrics_age_h: postedMs === null ? '' : Math.round((nowMs - postedMs) / 3600000),
+        metrics_age_h: postedMs === null ? '' : Math.round(((displayObservation ? Date.parse(displayObservation.at.replace(' ', 'T') + ':00+09:00') : nowMs) - postedMs) / 3600000),
       };
+      if (hasOrganic) updates.organic_history = JSON.stringify(history);
       if (hasOrganic) {
         updates.paid_impressions = paid;
         if (paid > 0) updates.promoted = 'yes';
@@ -150,8 +208,12 @@ function fetchTweetMetrics() {
         if (typeof npm.user_profile_clicks === 'number') updates.profile_clicks = npm.user_profile_clicks;
         if (typeof npm.url_link_clicks === 'number') updates.link_clicks = npm.url_link_clicks;
       }
-      var outcomeSnapshot = captureOutcomeMetrics(row, updates);
-      if (outcomeSnapshot) updates.outcome_metrics = outcomeSnapshot;
+      var outcomeSnapshot = hasOrganic ? captureOutcomeMetrics(row, updates) : '';
+      if (outcomeSnapshot) {
+        var snapshot = JSON.parse(outcomeSnapshot);
+        snapshot.metrics_source = 'organic';
+        updates.outcome_metrics = JSON.stringify(snapshot);
+      }
       // 手動で promoted=yes を付けた行は上書きで消さない（organic取得不可時の逃げ道）
       updateStockById(row.id, updates);
       updated++;
@@ -364,11 +426,12 @@ function importManualPosts(maxPosts) {
         posted_at: postedAt,
         tweet_id: String(t.id),
         notion_page_id: '',
-        impressions: m.impression_count || 0,
+        impressions: typeof m.impression_count === 'number' ? m.impression_count : '',
+        metrics_source: 'public', organic_history: '',
         likes: m.like_count || 0,
         retweets: m.retweet_count || 0,
         replies: m.reply_count || 0,
-        metrics_at: now,
+        metrics_at: now, metrics_checked_at: now,
         refines: '', promoted: '', paid_impressions: '',
         profile_clicks: '', link_clicks: '', axes: '',
       });
@@ -1113,7 +1176,7 @@ function diagnoseScoring(skipReliability) {
 }
 
 /**
- * 週次トリガー: メトリクス取得 → ベスト3をSlack通知
+ * 週次トリガー: メトリクス取得 → オーガニック増加ランキングをSlack通知
  */
 function weeklyMetricsReport() {
   // フォロワー数と手動投稿を先に取り込んでから全件のメトリクスを更新する
@@ -1139,22 +1202,72 @@ function weeklyMetricsReport() {
     return String(r.status) === STATUS.POSTED && r.metrics_at;
   });
   if (!all.length) return;
-  // 広告インプを分離できていないプロモ投稿(手動フラグのみ)はランキングから外す
-  var rows = all.filter(function (r) {
-    return !(String(r.promoted) === 'yes' && r.paid_impressions === '');
-  });
+  // 画面と同じ基準で、広告分離不可・不正な計測値を参考順位から除外する。
+  var rows = all.filter(reachReportedTotalEligible_);
   var excluded = all.length - rows.length;
   rows.sort(function (a, b) { return Number(b.impressions || 0) - Number(a.impressions || 0); });
 
-  var totalImp = 0, totalLikes = 0;
-  rows.forEach(function (r) {
-    totalImp += Number(r.impressions || 0);
-    totalLikes += Number(r.likes || 0);
+  var now = new Date();
+  var growth = organicGrowthRanking_(all, now.getTime());
+  var lines = [':chart_with_upwards_trend: *週次レポート｜オーガニックインプの増加*'];
+  lines.push('最新計測日: ' + (growth.asOf || '記録なし') + (growth.stale ? ' ⚠️ 取得が古いため、現在までの増加を示していません' : ''));
+  lines.push('最新日計測 ' + growth.measured + '件 / 比較可能 ' + growth.compared + '件 / 初回（直前値なし） ' + growth.first + '件 / 比較日相違で除外 ' + (growth.other || 0) + '件');
+  lines.push('最新日のオーガニック計測なし ' + Math.max(0, all.length - growth.measured) + '件');
+  lines.push('前回計測からの増加順です。比較期間は各投稿に記載（直近7日間の増加とは限りません）。');
+  lines.push('');
+  function postLabel(r) {
+    var body = String(r.text || '').replace(/[\r\n]+/g, ' ');
+    var label = body.slice(0, 60) + (body.length > 60 ? '…' : '');
+    // 投稿本文によるSlackメンション・リンク構文の解釈を避ける。
+    label = label.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return label + (/^\d+$/.test(String(r.tweet_id || '')) ? ' https://x.com/i/status/' + r.tweet_id : '');
+  }
+  if (growth.top.length) {
+    lines.push('*オーガニック増加 Top' + Math.min(10, growth.top.length) + '*');
+    growth.top.slice(0, 10).forEach(function (r, i) {
+      var delta = Number(r.delta);
+      lines.push((i + 1) + '. ' + (delta >= 0 ? '+' : '') + delta + '表示 / 最新累計 ' + r.imp + '表示');
+      lines.push('　比較: ' + r.previousAt + ' → ' + r.at);
+      if (r.rank && r.previousRank) {
+        lines.push('　累計順位（同じ比較日・比較可能な投稿内）: ' + r.previousRank + '位 → ' + r.rank + '位');
+      }
+      lines.push('　' + postLabel(r));
+    });
+  } else if (growth.compared > 0) {
+    lines.push('増加した投稿なし（比較可能な ' + growth.compared + '件）。');
+  } else {
+    lines.push('増加ランキングはまだありません。比較可能なオーガニック計測がそろうと表示します。');
+  }
+  lines.push('');
+  var recent = recentPostLeaders_(all, now.getTime());
+  lines.push('*直近7日投稿の上位（公開値を含む参考）*');
+  if (!recent.length) lines.push('対象の計測済み投稿はありません。');
+  recent.slice(0, 3).forEach(function (r, i) {
+    lines.push((i + 1) + '. 最新累計 ' + Number(r.impressions || 0) + '表示｜' + postLabel(r));
   });
+  lines.push('投稿日が直近7暦日の投稿を、保存済み最新累計で比較しています。');
+  lines.push('');
+  var previous = weeklyReachBaseline_(now);
+  lines.push('*参考: 保存済み累計インプ Top' + Math.min(10, rows.length) + '*');
+  lines.push('出所不明の値・公開値を含みます。オーガニック増加ランキングとは別集計です。');
+  lines.push('前回週次記録: ' + (previous.previousAt || 'なし（今回から比較記録を開始）'));
+  rows.slice(0, 10).forEach(function (r, i) {
+    var old = previous.byId[String(r.id)];
+    var change = '比較記録なし';
+    if (previous.previousAt) {
+      if (old) {
+        var diff = Number(r.impressions || 0) - Number(old.imp);
+        change = old.rank + '位 → ' + (i + 1) + '位 / ' + (diff >= 0 ? '+' : '') + diff + '表示';
+      } else {
+        change = '前回Top10外';
+      }
+    }
+    lines.push((i + 1) + '. ' + Number(r.impressions || 0) + '表示（' + change + '）｜' + postLabel(r));
+  });
+  if (excluded > 0) lines.push('広告分離不可・計測値不正など ' + excluded + '件は参考ランキングから除外。');
 
-  // フォロワー増を先頭に置く（このアカウントの最終目的）
   var week = followerSummary(7);
-  var lines = [];
+  lines.push('');
   if (week) {
     lines.push(':chart_with_upwards_trend: *フォロワー ' + week.current + '人（直近' + week.days + '日で ' +
       (week.gained >= 0 ? '+' : '') + week.gained + '人）*');
@@ -1163,30 +1276,17 @@ function weeklyMetricsReport() {
     lines.push(':chart_with_upwards_trend: フォロワー記録を開始しました（増減は明日以降から出ます）');
     lines.push('');
   }
-  lines.push(':trophy: 投稿トラクション（累計 ' + rows.length + '件 / オーガニックインプ ' + totalImp + ' / いいね ' + totalLikes + '）');
-  lines.push('');
-  // 表示順は常にオーガニックインプレッション。クリックは補助表示。
-  lines.push('オーガニックインプレッション Top10:');
-  rows.slice(0, 10).forEach(function (r, i) {
-    var promoTag = String(r.promoted) === 'yes' ? ' 💰広告分' + r.paid_impressions + 'は除外済み' : '';
-    var clickTag = r.profile_clicks !== ''
-      ? ' 👤' + r.profile_clicks + (Number(r.impressions) > 0 ? '(' + (Number(r.profile_clicks) / Number(r.impressions) * 100).toFixed(1) + '%)' : '')
-      : '';
-    lines.push((i + 1) + '.' + clickTag + ' 👁' + r.impressions + ' ❤️' + r.likes + ' 🔁' + r.retweets + ' 〔' + String(r.category) + '/' + (r.score === '' ? '手動' : r.score + '点') + '〕' + promoTag);
-    lines.push('　' + String(r.text).slice(0, 60) + (String(r.text).length > 60 ? '…' : ''));
-  });
-  if (excluded > 0) {
-    lines.push('');
-    lines.push('※広告インプを分離できない' + excluded + '件(promoted=yes・分離データなし)は集計から除外');
-  }
-  notifySlack(lines.join('\n'));
-
-  // 計測が飛んでいることに気づかないまま数字を読むのがいちばん危ないので、
-  // 分析より先に「いつの数字か」を出す
+  // 取得状況も同じ通知に入れ、ランキングと切り離さない。
   try {
-    notifySlack([':satellite: *計測データの状態*'].concat(metricsHealthLines()).join('\n'));
+    lines = lines.concat([':satellite: *計測データの状態*'], metricsHealthLines());
   } catch (e) {
     logEvent('metrics_health_error', String(e));
+  }
+  var delivery = notifySlack(lines.join('\n'));
+  if (delivery && delivery.ok === true) {
+    recordWeeklyReachRanks_(rows, now);
+  } else {
+    logEvent('weekly_reach_delivery_failed', '週次通知の成功を確認できないため比較記録は保存しません');
   }
   // データが溜まっていれば採点基準の妥当性検証と学習も回す
   try {
